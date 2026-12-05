@@ -43,3 +43,5 @@ __pycache__/
 .vscode/
 .DS_Store
 .workbuddy/
+# 下载站部署暂存（含二进制产物，不入库）
+.site/
