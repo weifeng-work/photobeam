@@ -574,6 +574,19 @@ is_latest_in_batch, state: pending|sending|sent|dropped, tries, drop_reason}`：
   （**MIUI 上进入 deviceidle 白名单后该闹钟不再被挂起**，Doze 下真实节拍可到分钟级；
   未放行时可能被 `Pending user blocked background alarms` 挂起）；③ 省电白名单 + 厂商自启动引导
   （分厂商页 + 完成回读，未完成显示"后台受限"红标）。**对外口径："最终一定到，息屏时可能迟到"。**
+- **v1.2.7 · 常驻通知 = 「同步能力存在」的唯一可见信号**（产品约束，用户明确要求）：
+  - **状态栏常驻 P：亮 P = 已连接；暗 P = 未连接但服务在跑；无 P = 服务未运行。**
+    为此未连接也占用状态栏 → 新通道 `photobeam_fg_off_v2`（IMPORTANCE_LOW，
+    系统图标用 `ic_stat_p_off`）；旧通道 `photobeam_fg_off`（MIN，不占状态栏）在升级时删除。
+    通道重要性创建后不可修改，只能换 id —— 这是必须新建 V2 的原因。
+  - `setOngoing(true)` 防划除（AOSP 有效，Android 13+ 官方文档亦如此要求）；但 MIUI / ColorOS
+    会无视 `setOngoing` 直接放行划除，因此再挂 `setDeleteIntent` → `NotiRestoreReceiver`：
+    服务仍在跑且 `icon_mode != none` 时**立刻重发通知**，并弹一次（20 秒限流）
+    Toast「PhotoBeam 仍在运行，通知已恢复；要真正停止请点通知里的『停止』」。
+  - **降级通知（带 `setTimeoutAfter` 的 NOTI_ID_FALLBACK）不挂 deleteIntent** ——
+    否则「过期取消」会被当成「用户划掉」而反复恢复，形成死循环。
+  - 恢复路径只能走「服务已存在」：`running == false` 或用户点过「停止」（`icon_mode=none`）
+    时一律不复活，避免把主动停止又拉起来。
 
 ### 7.6 开机流程 [P0-12]
 **v1.4 按实测改写**（见 §11 偏离 4）：targetSdk 36 触发 BOOT_COMPLETED FGS 禁令，

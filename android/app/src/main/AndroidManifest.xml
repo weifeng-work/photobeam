@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+<manifest android:versionName="1.2.7" android:versionCode="10207" xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.photobeam.app">
 
     <uses-permission android:name="android.permission.INTERNET" />
@@ -67,5 +67,8 @@
 
         <!-- 通知里的「停止」动作（PendingIntent 带 ACTION_STOP）→ 直接停服务 [A1] -->
         <receiver android:name=".StopReceiver" android:exported="false" />
+
+        <!-- 常驻通知被划掉 → 立即恢复（deleteIntent 指向这里）[v1.2.7] -->
+        <receiver android:name=".NotiRestoreReceiver" android:exported="false" />
     </application>
 </manifest>

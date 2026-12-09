@@ -21,18 +21,26 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.provider.MediaStore
+import android.widget.Toast
 import java.net.Socket
 
 class SenderService : Service() {
     companion object {
         const val CH_ON = "photobeam_fg_on_v2" // 已连接（V2：LOW——状态栏图标照常显示但不响铃；旧 id 已提交 DEFAULT 不可改，审核§七②）
-        const val CH_OFF = "photobeam_fg_off"  // 未连接（状态栏无图标，仅下拉可见）
+        const val CH_OFF = "photobeam_fg_off"     // 旧通道：MIN，不占状态栏；仅为删除保留
+        // [v1.2.7] 未连接也要在状态栏留一个「暗 P」：
+        //   用户的心智模型是「通知在 = 同步能力在」，划掉通知就不知道还在不在跑。
+        //   旧通道 IMPORTANCE_MIN 不占状态栏，划掉后屏幕上没有任何痕迹；
+        //   通道重要性创建后不可改 → 换新 id（V2 = LOW），并删掉旧通道。
+        const val CH_OFF_V2 = "photobeam_fg_off_v2"
         /** 降级/故障提示通道：IMPORTANCE_MIN → 只在下拉通知里可见，**不占状态栏**。
          *  这样"状态栏图标"这个位置只承载"已连接"这一个语义，用户不会误读。 */
         const val CH_DOWN = "photobeam_fg_down"
         const val ACTION_STOP = "photobeam.stop"
         /** 应用已在前台 → 重试恢复正规前台服务通知（解除降级态） */
         const val ACTION_ENSURE_FGS = "photobeam.ensure.fgs"
+        /** 常驻通知被用户划掉 → 立刻重发（deleteIntent 触发） */
+        const val ACTION_RESTORE = "photobeam.restore.noti"
         /** ③ 立即同步 → 立刻跑一轮对账+冲刷，并把结果写回 prefs 供 UI 回显 [A3] */
         const val ACTION_SYNC_NOW = "photobeam.sync.now"
         /** [Stage 14] **补传**：把选中目录里已存在的历史照片也扫一遍。
@@ -429,6 +437,12 @@ class SenderService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
+        // [v1.2.7] 通知被划掉 → 立即重发（AOSP 下 setOngoing 本可拦住，MIUI 等会放行划除）
+        if (intent?.action == ACTION_RESTORE) {
+            android.util.Log.d("PhotoBeam", "通知被划掉 → 立即恢复常驻通知")
+            startForegroundCompat()
+            maybeToastRestored()
+        }
         // [A3] ③ 立即同步：立刻跑一轮对账+冲刷，结束时把结果写回 prefs（UI 轮询回显）
         if (intent?.action == ACTION_SYNC_NOW) {
             android.util.Log.d("PhotoBeam", "收到立即同步请求")
@@ -530,16 +544,24 @@ class SenderService : Service() {
         nm.createNotificationChannel(
             NotificationChannel(CH_ON, "PhotoBeam · 已连接", NotificationManager.IMPORTANCE_LOW))
         nm.createNotificationChannel(
-            NotificationChannel(CH_OFF, "PhotoBeam · 未连接", NotificationManager.IMPORTANCE_MIN))
+            NotificationChannel(CH_OFF_V2, "PhotoBeam · 未连接", NotificationManager.IMPORTANCE_LOW))
+        // 旧通道（MIN，不显示图标）已无引用 → 删除，避免系统设置里出现两个同名通道
+        try { nm.deleteNotificationChannel(CH_OFF) } catch (e: Exception) { }
         val pending = pendingIntent(Intent(this, MainActivity::class.java))
         // [A1] 通知里的「停止」动作：不打开应用也能停掉服务。
         // 用 BroadcastReceiver + stopService（后台 stopService 不受"后台不能起服务"限制）。
         val stopPi = PendingIntent.getBroadcast(this, 3,
             Intent(this, StopReceiver::class.java).setAction(ACTION_STOP),
             PendingIntent.FLAG_IMMUTABLE)
+        // 用户划掉通知时的唯一可靠回调是 setDeleteIntent。
+        // 走 BroadcastReceiver 而不是直接重启服务：停止流程里我们也会 cancel 通知，
+        // 直接重启会把「用户点了停止」变成「又被拉起来」。
+        val restorePi = PendingIntent.getBroadcast(this, 4,
+            Intent(this, NotiRestoreReceiver::class.java).setAction(ACTION_RESTORE),
+            PendingIntent.FLAG_IMMUTABLE)
         val pc = pairing.loadPairedPC()
         val on = linkOk && pc != null
-        val chId = if (on) CH_ON else CH_OFF
+        val chId = if (on) CH_ON else CH_OFF_V2
         // 图标 [用户需求]：自绘空心 P（不再用系统上传箭头，防撞车/误会）
         val icon = when {
             uploading -> UPLOAD_FRAMES[0]
@@ -554,7 +576,8 @@ class SenderService : Service() {
                 (if (queue.pendingCount() > 0) " · 待补发 ${queue.pendingCount()} 张" else "")
         }
         // 同一个 channel / icon / 文案 → 降级通知与 FGS 通知的"可见性语义"完全一致：
-        //   状态栏出现 P ⟺ 已连接（CH_ON=LOW 显示图标；CH_OFF=MIN 只在下拉可见）。
+        //   状态栏常驻 P：亮 P = 已连接；暗 P = 未连接但服务在跑；无 P = 服务未运行。
+        //   （v1.2.7 起未连接也占状态栏：用户把「通知存在」当作「同步能力存在」的判据）
         // 唯一差别：降级版用独立 id + 自动过期（见 postStatus 注释）。
         fun build(timeoutMs: Long): Notification =
             Notification.Builder(this, chId)
@@ -562,6 +585,8 @@ class SenderService : Service() {
                 .setContentText(notifyText ?: text)
                 .setContentIntent(pending)
                 .setOngoing(true)
+                // 重发时不响铃/不弹横幅（划掉后立即恢复，不能变成打扰）
+                .setOnlyAlertOnce(true)
                 // [A1] 通知动作：停止同步服务（不打开应用也能停）
                 .addAction(android.R.drawable.ic_menu_close_clear_cancel, "停止", stopPi)
                 .setSmallIcon(
@@ -569,7 +594,15 @@ class SenderService : Service() {
                         UPLOAD_FRAMES[animLevel % UPLOAD_FRAMES.size]
                     else icon
                 )
-                .apply { if (timeoutMs > 0) setTimeoutAfter(timeoutMs) }
+                .apply {
+                    if (timeoutMs > 0) {
+                        // 降级通知会自动过期 → 不挂 deleteIntent，
+                        // 否则「过期即恢复」会变成无限复活
+                        setTimeoutAfter(timeoutMs)
+                    } else {
+                        setDeleteIntent(restorePi)
+                    }
+                }
                 .build()
         postStatus(build(0), build(FALLBACK_TIMEOUT_MS))
     }
@@ -718,6 +751,22 @@ class SenderService : Service() {
     }
 
     private var notifyText: String? = null
+    /** 通知被划掉后的解释性提示（20 秒内只提示一次，避免反复划掉刷屏） */
+    private var lastRestoreToastMs = 0L
+    private fun maybeToastRestored() {
+        val now = System.currentTimeMillis()
+        if (now - lastRestoreToastMs < 20_000L) return
+        lastRestoreToastMs = now
+        try {
+            Toast.makeText(
+                this,
+                "PhotoBeam 仍在运行，通知已恢复；要真正停止请点通知里的「停止」",
+                Toast.LENGTH_LONG
+            ).show()
+        } catch (e: Exception) {
+        }
+    }
+
     private fun updateNotification(text: String? = null) {
         notifyText = text
         try {
@@ -1277,6 +1326,33 @@ class UpgradeReceiver : BroadcastReceiver() {
  *   ② startForegroundService 会给系统一个"5 秒内必须 startForeground"的欠条，
  *      而停止流程根本不会调 startForeground → 触发 ForegroundServiceDidNotStartInTime。
  */
+/**
+ * 常驻通知被划掉 → 立刻恢复。
+ *
+ * Android 13+ 允许用户划掉前台服务通知（setOngoing 在 AOSP 下能拦住，
+ * 但 MIUI / ColorOS 等会无视）。通知一消失，用户就失去「同步能力还在」的
+ * 唯一可见信号（状态栏图标随通知一起消失）。
+ *
+ * 这里**不无条件启动服务**：只有服务确实在跑、且用户没点过「停止」
+ *（icon_mode != none）时才重发，避免把主动停止又"复活"。
+ */
+class NotiRestoreReceiver : BroadcastReceiver() {
+    override fun onReceive(ctx: Context, intent: Intent) {
+        if (intent.action != SenderService.ACTION_RESTORE) return
+        if (!SenderService.running) return
+        val prefs = ctx.getSharedPreferences("photobeam", Context.MODE_PRIVATE)
+        if (prefs.getString("icon_mode", "") == "none") return
+        android.util.Log.d("PhotoBeam", "常驻通知被划掉 → 请求恢复")
+        try {
+            ctx.startService(
+                Intent(ctx, SenderService::class.java).setAction(SenderService.ACTION_RESTORE)
+            )
+        } catch (e: Exception) {
+            android.util.Log.w("PhotoBeam", "恢复通知失败: ${e.message}")
+        }
+    }
+}
+
 class StopReceiver : BroadcastReceiver() {
     override fun onReceive(ctx: Context, intent: Intent) {
         if (intent.action != SenderService.ACTION_STOP) return
