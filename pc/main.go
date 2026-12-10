@@ -532,11 +532,11 @@ func writeCrashDump(r any) {
 
 func firewallRuleState() string {
 	for _, rule := range []string{"PhotoBeam-TCP", "PhotoBeam-UDP"} {
-		p, found := firewallRulePrograms(rule)
+		progs, found := firewallRulePrograms(rule)
 		if !found {
 			return "未找到（入站可能被拦，请用托盘『修复防火墙规则』）"
 		}
-		if p == "" {
+		if len(progs) == 0 {
 			return "存在（" + rule + "，但未按程序路径绑定，只按端口放行）"
 		}
 	}
@@ -593,12 +593,20 @@ func addFirewallRulesElevated() int {
 	if exe, err := os.Executable(); err == nil && exe != "" {
 		prog = ` program="` + exe + `"`
 	}
-	r1 := shellExecuteRunAs("netsh", `advfirewall firewall add rule name="PhotoBeam-TCP" dir=in action=allow protocol=TCP localport=5416-5436 profile=any`+prog)
-	if r1 <= 32 {
-		return r1
-	}
-	r2 := shellExecuteRunAs("netsh", `advfirewall firewall add rule name="PhotoBeam-UDP" dir=in action=allow protocol=UDP localport=5416 profile=any`+prog)
-	return r2
+	// 先删同名旧规则再建。
+	//
+	// 历史版本只 add 不 delete，导致同名规则越积越多：早期留下的「未按程序绑定」
+	// 旧规则会让 firewallRulePrograms 读到空路径 → 判不一致 → 又 add 一条，
+	// 形成「越修越乱」的正反馈。删干净再建，每次重建后都只剩两条干净的规则。
+	//
+	// 全部合并进一次 cmd 调用，因为 shellExecuteRunAs 每次都会弹 UAC，
+	// 分成四次会让用户连点四个确认框。
+	// delete 失败（规则本来就不存在）属正常，用 >nul 2>&1 静默继续。
+	script := `netsh advfirewall firewall delete rule name="PhotoBeam-TCP" >nul 2>&1 & ` +
+		`netsh advfirewall firewall delete rule name="PhotoBeam-UDP" >nul 2>&1 & ` +
+		`netsh advfirewall firewall add rule name="PhotoBeam-TCP" dir=in action=allow protocol=TCP localport=5416-5436 profile=any` + prog + ` & ` +
+		`netsh advfirewall firewall add rule name="PhotoBeam-UDP" dir=in action=allow protocol=UDP localport=5416 profile=any` + prog
+	return shellExecuteRunAs("cmd.exe", "/c "+script)
 }
 
 func setAutostart(on bool) {

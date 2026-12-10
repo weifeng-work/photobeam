@@ -561,28 +561,45 @@ func wlanSSID() string {
 
 // ---------- 防火墙规则路径 vs 当前 exe（协议 §8:291） ----------
 
-// firewallRulePrograms：取防火墙规则里绑定的程序路径
-// 返回 (路径, 规则是否存在)；端口规则（未按程序绑定）存在但没有 Program 行 → ("", true)
-func firewallRulePrograms(rule string) (string, bool) {
-	out, err := runCapture("netsh", "advfirewall", "firewall", "show", "rule", "name="+rule)
+// firewallRulePrograms：取防火墙规则里绑定的**所有**程序路径。
+//
+// 两个必须的参数，少一个这个函数就永远返回空：
+//
+//  1. **verbose** —— 不加的话 `netsh show rule` 根本不输出「程序」字段。
+//     这是规则无限堆积的根因：读不到路径 → 判「只按端口放行」→ 每次启动
+//     都重建一次规则，而旧版重建只 add 不 delete。
+//  2. **chcp 65001** —— 中文 Windows 上 netsh 输出 GBK，与源码里的 UTF-8
+//     标签字面量永远匹配不上；切到 UTF-8 后 netsh 改用英文标签（Program:），
+//     顺带也解决了中文路径的编码问题。
+//
+// 同名规则可以有多条（旧版只 add 不 delete 会堆积），这里返回全部而不是
+// 只看第一条——否则判定结果会取决于 netsh 把哪条排在前面。
+//
+// 返回 (路径列表, 规则是否存在)；只按端口放行的规则存在但没有 Program 行 → (空列表, true)
+func firewallRulePrograms(rule string) ([]string, bool) {
+	out, err := runCapture("cmd", "/c",
+		"chcp 65001>nul & netsh advfirewall firewall show rule name="+rule+" verbose")
 	if err != nil {
-		return "", false
+		return nil, false
 	}
 	found := strings.Contains(out, rule)
+	var progs []string
 	for _, ln := range strings.Split(out, "\n") {
 		v := strings.TrimSpace(ln)
-		// 本地化标签：「程序:」/「Program:」
 		i := strings.Index(v, ":")
 		if i <= 0 {
 			continue
 		}
 		label := strings.TrimSpace(v[:i])
-		if label != "程序" && !strings.EqualFold(label, "Program") {
+		// 英文标签（chcp 65001 生效）或中文标签（chcp 未生效时兜底）
+		if !strings.EqualFold(label, "Program") && label != "程序" {
 			continue
 		}
-		return strings.TrimSpace(v[i+1:]), found
+		if p := strings.TrimSpace(v[i+1:]); p != "" {
+			progs = append(progs, p)
+		}
 	}
-	return "", found
+	return progs, found
 }
 
 // firewallPathVerdict：规则里的程序路径与当前 exe 是否一致
@@ -594,19 +611,27 @@ func firewallPathVerdict() string {
 	exe, _ = filepath.Abs(exe)
 	var parts []string
 	for _, rule := range []string{"PhotoBeam-TCP", "PhotoBeam-UDP"} {
-		p, found := firewallRulePrograms(rule)
+		progs, found := firewallRulePrograms(rule)
 		if !found {
 			parts = append(parts, rule+": 未找到规则")
 			continue
 		}
-		if p == "" {
+		if len(progs) == 0 {
 			parts = append(parts, rule+": 不一致（规则未按程序路径绑定，只按端口放行）")
 			continue
 		}
-		if strings.EqualFold(filepath.Clean(p), filepath.Clean(exe)) {
+		// 同名规则可能有多条，只要有一条绑的是当前 exe 就算一致
+		matched := false
+		for _, p := range progs {
+			if strings.EqualFold(filepath.Clean(p), filepath.Clean(exe)) {
+				matched = true
+				break
+			}
+		}
+		if matched {
 			parts = append(parts, rule+": 一致")
 		} else {
-			parts = append(parts, rule+": 不一致（规则指向 "+p+"）")
+			parts = append(parts, rule+": 不一致（规则指向 "+progs[0]+"）")
 		}
 	}
 	return strings.Join(parts, "；") + "｜当前 exe: " + exe
