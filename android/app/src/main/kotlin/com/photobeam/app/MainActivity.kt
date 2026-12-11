@@ -105,6 +105,7 @@ class MainActivity : Activity() {
     private lateinit var prefs: android.content.SharedPreferences
     private lateinit var queue: QueueStore
     private lateinit var statusView: TextView
+    private lateinit var updateRow: Button
 
     /** UI 线程 Handler：只用于「③ 立即同步」的轮询回显 [A3] */
     private val uiHandler = Handler(Looper.getMainLooper())
@@ -256,11 +257,15 @@ class MainActivity : Activity() {
         val bDiag = btn("⑦ 导出诊断信息")
         // [Stage 8] 同步目录筛选：用户选择哪些手机相册目录参与同步
         val bDirs = btn("⑧ 选择同步文件夹（默认不同步任何目录）")
-        // [Stage 11] 检查更新：只查版本、只给下载链接，不自动下载/安装
-        val bUpdate = btn("⑨ 检查更新")
+        // [Stage 11 → v1.2.8] 检查更新提到首屏：状态行下面第一个就是它。
+        // 不再只是"给个链接"，而是 应用内下载 → 唤起系统安装器（一次点击）。
+        // 行的文案由 updatePhase 状态机驱动，默认是"检查更新"。
+        updateRow = btn("检查更新")
+        updateRow.setOnClickListener { onUpdateRowClick() }
 
         root.addView(title)
         root.addView(statusView)
+        root.addView(updateRow)
         root.addView(bPerm)
         root.addView(bPermSys)
         root.addView(bPair)
@@ -271,7 +276,6 @@ class MainActivity : Activity() {
         root.addView(bStop)
         root.addView(bDiag)
         root.addView(bDirs)
-        root.addView(bUpdate)
 
         // [Stage 9 · 修复] 内容超出屏幕时无法滚动 —— ⑦「导出诊断信息」被裁到只剩 21px，
         // ⑧「选择同步文件夹」完全在屏幕外，用户根本点不到。
@@ -360,7 +364,7 @@ class MainActivity : Activity() {
         }
         bDiag.setOnClickListener { exportDiagnostics() }
         bDirs.setOnClickListener { showDirPicker(firstRun = false) }
-        bUpdate.setOnClickListener { checkUpdateAsync() }
+        // 旧 ⑨「检查更新」按钮已移除：入口 = 首屏状态行下面的更新行
 
         // [Stage 16] 只申请「真的还缺」的权限。
         // 已经是全量授权时**一个都不申请** —— 否则请求 READ_MEDIA_VISUAL_USER_SELECTED
@@ -415,41 +419,80 @@ class MainActivity : Activity() {
      * （系统会显示「允许此应用安装其他应用」的 scary 说明），国产 ROM 审核更严，
      * 收益不抵摩擦。所以本版只做到「知道有新版 + 一点就跳下载页」。
      */
+    // ── 应用内更新（v1.2.8）：首屏更新行状态机 ──
+    // phase: idle=检查更新 / checking / hasNew=点此更新 / downloading / ready=点此安装 / error=重试
+    private var updatePhase = "idle"
+    private var latestUpdate: UpdateResult? = null
+    private var pendingApkUri: Uri? = null
+    private var pendingVersion = ""
+
+    private fun onUpdateRowClick() {
+        when (updatePhase) {
+            "idle", "error" -> checkUpdateAsync()
+            "hasNew" -> downloadUpdateAsync()
+            "ready" -> installPendingApk()
+            // checking / downloading 期间不响应点击
+        }
+    }
+
+    private fun setUpdateRow(text: String, phase: String? = null) {
+        phase?.let { updatePhase = it }
+        updateRow.text = text
+    }
+
     private fun checkUpdateAsync() {
-        statusView.text = "正在检查更新…"
+        setUpdateRow("正在检查更新…", "checking")
         Thread {
             val cur = UpdateChecker.currentVersion(this)
             val r = UpdateChecker.check(this, cur)
             runOnUiThread {
                 when {
-                    r.error.isNotEmpty() ->
-                        AlertDialog.Builder(this)
-                            .setTitle("检查更新失败")
-                            .setMessage("${r.error}\n\n" +
-                                "（可能当前网络访问不了 GitHub。PhotoBeam 本身不需要联网——" +
-                                "数据只在本机与手机之间走局域网。）")
-                            .setPositiveButton("好", null).show()
-                    r.hasNew ->
-                        AlertDialog.Builder(this)
-                            .setTitle("有新版本：v${r.latest}")
-                            .setMessage("当前版本：v${r.current}\n\n" +
-                                (if (r.notes.isNotEmpty()) "${r.notes}\n\n" else "") +
-                                "下载地址：\n${r.pageUrl}\n\n" +
-                                "（PhotoBeam 不会自动下载或安装，请自行下载后安装。）")
-                            .setPositiveButton("打开下载页") { _, _ -> openUrl(r.pageUrl) }
-                            .setNegativeButton("取消", null).show()
-                    else ->
-                        AlertDialog.Builder(this)
-                            .setTitle("已是最新版本")
-                            .setMessage("当前版本 v${r.current}，没有新版本。")
-                            .setPositiveButton("好", null).show()
+                    r.error.isNotEmpty() -> setUpdateRow(
+                        "检查更新失败（${r.error.take(24)}）· 点此重试", "error")
+                    r.hasNew -> {
+                        latestUpdate = r
+                        setUpdateRow("发现新版本 v${r.latest} · 点此更新", "hasNew")
+                    }
+                    else -> setUpdateRow("已是最新 v${r.current} · 点击重查", "idle")
                 }
                 refreshStatus()
             }
         }.start()
     }
 
-    /** 用系统浏览器打开下载页 */
+    private fun downloadUpdateAsync() {
+        val r = latestUpdate ?: return
+        setUpdateRow("开始下载…", "downloading")
+        Thread {
+            try {
+                val uri = UpdateChecker.downloadApk(applicationContext, r) { pct ->
+                    runOnUiThread { if (updatePhase == "downloading") updateRow.text = "下载中 $pct%" }
+                }
+                pendingApkUri = uri
+                pendingVersion = r.latest
+                runOnUiThread {
+                    setUpdateRow("安装包已就绪 · 点此安装", "ready")
+                    installPendingApk() // 下载完直接唤起安装器，少一步点击
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    setUpdateRow("下载失败（${e.message?.take(24)}）· 点此重试", "hasNew")
+                }
+            }
+        }.start()
+    }
+
+    private fun installPendingApk() {
+        val uri = pendingApkUri ?: return
+        try {
+            UpdateChecker.installApk(this, uri)
+            setUpdateRow("请在弹出的安装器里确认安装", "ready")
+        } catch (e: Exception) {
+            statusView.text = "无法打开安装器：${e.message}"
+        }
+    }
+
+    // 用系统浏览器打开链接（下载页/Release 页兜底入口）
     private fun openUrl(url: String) {
         try {
             startActivity(Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(url))
@@ -458,6 +501,7 @@ class MainActivity : Activity() {
             statusView.text = "无法打开浏览器：${e.message}"
         }
     }
+
 
     // ---------- 同步目录选择 [Stage 8] ----------
 
@@ -629,6 +673,15 @@ class MainActivity : Activity() {
         val devDir = prefs.getString("pc_dev_dir", "") ?: ""
         if (pcFp != null && devDir.isEmpty()) {
             SenderService.start(this, SenderService.ACTION_FETCH_DEVDIR)
+        }
+        // [v1.2.8] 用户从安装器回来：装成了新版本 → 复位更新行；
+        // 没装成（点了取消）→ 保留「点此安装」入口
+        if (pendingVersion.isNotEmpty() && pendingApkUri != null &&
+            UpdateChecker.currentVersion(this) == pendingVersion
+        ) {
+            pendingApkUri = null
+            pendingVersion = ""
+            setUpdateRow("已是最新 v${UpdateChecker.currentVersion(this)}", "idle")
         }
     }
 

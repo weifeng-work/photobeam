@@ -2020,6 +2020,34 @@ Windows 会先给子进程建一个控制台窗口** → 每秒 2 个 netsh = �
 需要验证的三点：① MIUI 上划掉后通知是否 1 秒内回来；② 状态栏暗 P 是否常驻；
 ③ 点「停止」后是否确实不再复活。下次接上手机必须补验。
 
+### 5.28 第二十轮：应用内更新（下载 + 唤起安装器）+ 更新入口提到首屏（v1.2.8）
+
+**用户诉求**：apk 更新不会自动推送，只能手动去下载页——太麻烦。选了「应用内下载 +
+唤起系统安装器」方案，并把「检查更新」从底部 ⑨ 按钮提到首屏（状态区下面第一行）。
+
+**实现**：
+
+- `UpdateChecker.check()` 解析 Release JSON 里的 `assets[]`，拿到 `PhotoBeam.apk` 直链
+  （`UpdateResult.apkUrl`；降级网页通道拿不到直链 → 只剩站点源）。
+- `UpdateChecker.downloadApk()`：主源 `jinduan.net/photobeam/PhotoBeam.apk`（国内直连快），
+  失败自动切 GitHub 资产直链；写入 `MediaStore.Downloads`（`IS_PENDING` 保护半截文件），
+  返回 content:// uri。无需 FileProvider / androidx（本项目零 androidx 依赖）。
+- `UpdateChecker.installApk()`：`ACTION_VIEW` + `vnd.android.package-archive` +
+  `FLAG_GRANT_READ_URI_PERMISSION` → 系统安装器。需 `REQUEST_INSTALL_PACKAGES`
+  + 首次允许「安装未知应用」；**每次安装仍由系统确认**（协议红线：不静默安装）。
+- MainActivity：更新行提到状态区下面第一行，按 phase 状态机流转
+  （idle / checking / hasNew / downloading / ready / error）；
+  `onResume` 里检测「用户从安装器回来且版本已是新」→ 自动复位「已是最新」。
+
+**踩坑登记**：
+
+- 用脚本对 MainActivity 做大段替换时，因 `\\n` 转义与实际不一致匹配失败 → 改用
+  「首尾锚点 + 整块替换」的稳健写法；锚点截掉尾部标记导致 `openUrl` 重复定义，
+  编译前靠重复定义检查抓出。教训：锚点替换要明确「截到哪、留什么」。
+- 备用测试机（Redmi K20 Pro，Android 10）装不上——**minSdk = 33**，MIUI 报
+  `INSTALL_FAILED_USER_RESTRICTED: Invalid apk` 是误导，真实原因是 SDK 太老。
+  1.2.8 未做真机 E2E（检查→下载→安装全链路），下次连上 Android 13+ 真机必须补验。
+
 ## 6. 遗留
 
 1. ~~**计划任务看门狗**未实现~~ → **第五轮已用「隐藏监护进程」实现**（不需要注册系统计划任务、不需要提权）。

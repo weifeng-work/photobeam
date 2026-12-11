@@ -11,7 +11,12 @@ package com.photobeam.app
 // 版本号来源：构建时由 build-android.sh 注入到 AndroidManifest 的 versionName
 // （与仓库根的 VERSION 文件、GitHub Release 的 tag v<VERSION> 三者一致）。
 
+import android.app.Activity
+import android.content.ContentValues
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.provider.MediaStore
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
@@ -23,6 +28,7 @@ data class UpdateResult(
     val hasNew: Boolean = false,  // 是否有新版
     val pageUrl: String = "",     // Release 页面
     val notes: String = "",       // 发布说明首行
+    val apkUrl: String = "",      // Release 里 PhotoBeam.apk 的直链（无则只有页面）
     val error: String = ""        // 非空 = 检查失败
 )
 
@@ -78,10 +84,22 @@ object UpdateChecker {
                 val latest = o.optString("tag_name", "").trim().removePrefix("v")
                 val notes = firstLine(o.optString("body", ""))
                 val url = o.optString("html_url", "").ifBlank { PAGE }
+                // Release 里的 APK 直链（应用内下载用；缺失时调用方只走 jinduan.net 源）
+                var apkUrl = ""
+                o.optJSONArray("assets")?.let { arr ->
+                    for (i in 0 until arr.length()) {
+                        val a = arr.getJSONObject(i)
+                        if (a.optString("name") == "PhotoBeam.apk") {
+                            apkUrl = a.optString("browser_download_url", "")
+                            break
+                        }
+                    }
+                }
                 res.copy(
                     latest = latest,
                     pageUrl = url,
                     notes = notes,
+                    apkUrl = apkUrl,
                     hasNew = latest.isNotBlank() && compareVersions(latest, current) > 0
                 )
             } finally {
@@ -155,6 +173,94 @@ object UpdateChecker {
             if (l.isNotEmpty()) return l
         }
         return ""
+    }
+
+    // ── 应用内下载（v1.2.8）────────────────────────────────────────────
+
+    /** 主源：自有下载站（国内直连快）；备源：GitHub Release 资产直链 */
+    private const val SITE_APK = "https://jinduan.net/photobeam/PhotoBeam.apk"
+
+    /** 下载超时（毫秒） */
+    private const val DL_TIMEOUT_MS = 30_000
+
+    /**
+     * 下载新版本 APK 到系统「下载」目录（MediaStore.Downloads），返回 content:// uri。
+     * 主源 jinduan.net，失败自动切 GitHub Release 资产直链。
+     * **必须后台线程调用**；onProgress 收到 0..100。
+     */
+    fun downloadApk(ctx: Context, r: UpdateResult, onProgress: (Int) -> Unit): Uri {
+        val urls = listOf(SITE_APK, r.apkUrl).filter { it.isNotBlank() }.distinct()
+        var last: Exception? = null
+        for (u in urls) {
+            try {
+                return downloadToDownloads(ctx, u, r.latest, onProgress)
+            } catch (e: Exception) {
+                last = e
+            }
+        }
+        throw last ?: IllegalStateException("下载失败")
+    }
+
+    private fun downloadToDownloads(
+        ctx: Context, urlStr: String, version: String, onProgress: (Int) -> Unit
+    ): Uri {
+        val resolver = ctx.contentResolver
+        val name = "PhotoBeam-$version.apk"
+        val values = ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, name)
+            put(MediaStore.MediaColumns.MIME_TYPE, "application/vnd.android.package-archive")
+            put(MediaStore.MediaColumns.IS_PENDING, 1)
+        }
+        val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+            ?: throw IllegalStateException("无法创建下载记录")
+        val conn = URL(urlStr).openConnection() as HttpURLConnection
+        try {
+            conn.connectTimeout = DL_TIMEOUT_MS
+            conn.readTimeout = DL_TIMEOUT_MS
+            conn.setRequestProperty("User-Agent", "PhotoBeam/$version (update-download)")
+            if (conn.responseCode != 200) {
+                throw IllegalStateException("HTTP ${conn.responseCode}")
+            }
+            val total = conn.contentLengthLong
+            resolver.openOutputStream(uri)?.use { os ->
+                conn.inputStream.use { ins ->
+                    val buf = ByteArray(64 * 1024)
+                    var read = 0L
+                    var lastPct = -1
+                    while (true) {
+                        val n = ins.read(buf)
+                        if (n < 0) break
+                        os.write(buf, 0, n)
+                        read += n
+                        if (total > 0) {
+                            val pct = (read * 100 / total).toInt()
+                            if (pct != lastPct) {
+                                lastPct = pct
+                                onProgress(pct)
+                            }
+                        }
+                    }
+                }
+            } ?: throw IllegalStateException("无法写入下载目录")
+            // 写完 → 取消 pending，文件对系统安装器可见
+            val done = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
+            resolver.update(uri, done, null, null)
+            return uri
+        } catch (e: Exception) {
+            // 失败清理半截文件
+            try { resolver.delete(uri, null, null) } catch (e2: Exception) { }
+            throw e
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    /** 用系统安装器打开 APK（首次会要求允许「安装未知应用」，之后一次点击） */
+    fun installApk(activity: Activity, uri: Uri) {
+        val i = Intent(Intent.ACTION_VIEW)
+            .setDataAndType(uri, "application/vnd.android.package-archive")
+            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+        activity.startActivity(i)
     }
 
     /**

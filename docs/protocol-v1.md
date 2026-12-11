@@ -627,6 +627,25 @@ is_latest_in_batch, state: pending|sending|sent|dropped, tries, drop_reason}`：
 - 判不出指纹（网关不可读 → `unknown`）时**不写入**，保留旧值 ——
   把 `unknown` 存进去等于把「判不出」变成「判得出且不同」，下一轮会永久阻断发送。
 
+### 7.9 应用更新（Android，v1.2.8）[Stage 11 起迭代]
+
+- **检查**：手动触发（首屏「更新行」点击），查 GitHub latest release；
+  匿名 API 限流时降级走网页重定向通道（Stage 11 既定方案，见 `Update.kt`）。
+  版本比较与 PC 端 `compareVersions` 同规则。
+- **下载**：发现新版本后**应用内下载**，主源 = 自有下载站
+  `https://jinduan.net/photobeam/PhotoBeam.apk`（国内直连快），失败自动切
+  GitHub Release 资产直链；APK 落系统「下载」目录（MediaStore.Downloads，
+  `IS_PENDING` 保护半截文件不外泄）。
+- **安装**：下载完成自动唤起系统安装器（`ACTION_VIEW` + content uri +
+  `FLAG_GRANT_READ_URI_PERMISSION`）。需要 `REQUEST_INSTALL_PACKAGES` 权限 +
+  首次允许「安装未知应用」；**每次安装仍由系统确认，不存在静默更新**
+  （协议红线：不引入吓人权限、不做静默替换）。
+- **入口**：首屏状态区下的更新行，按状态流转：
+  检查更新 → 发现新版本 · 点此更新 → 下载中 N% → 请在安装器确认 → 已是最新。
+  装/不装都不影响同步服务；装完回到应用自动复位更新行。
+- **不做**：自动下载（无用户操作就下 15MB）、静默安装（系统不允许）、
+  第三方应用市场分发。
+
 ## 8. PC 端（Receiver）
 
 - **托盘**：`fyne.io/systray`（定案，不用 walk——cgo/MinGW 冲突）；向导/弹窗用
